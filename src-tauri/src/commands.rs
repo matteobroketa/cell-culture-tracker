@@ -2,7 +2,7 @@ use crate::{db, models::*, AppState};
 use chrono::Utc;
 use csv::Writer;
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tauri::{AppHandle, State};
@@ -265,18 +265,38 @@ fn passage_flask_with_connection(
   Ok(passage)
 }
 
+/// Spreadsheet programs run a cell as a formula when it starts with one of
+/// these characters, so exported text that begins with them gets a leading
+/// apostrophe.
+fn neutralize_formula(text: &str) -> String {
+  match text.chars().next() {
+    Some('=') | Some('+') | Some('-') | Some('@') | Some('\t') | Some('\r') => format!("'{text}"),
+    _ => text.to_string(),
+  }
+}
+
+fn csv_text<S: Serializer>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+  match value {
+    Some(text) => serializer.serialize_some(&neutralize_formula(text)),
+    None => serializer.serialize_none(),
+  }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportRow {
   record_type: String,
   id: String,
+  #[serde(serialize_with = "csv_text")]
   name: Option<String>,
   flask_type: Option<String>,
   plate_format: Option<i32>,
   well_key: Option<String>,
   incubator_id: Option<String>,
+  #[serde(serialize_with = "csv_text")]
   incubator_name: Option<String>,
   cell_line_id: Option<String>,
+  #[serde(serialize_with = "csv_text")]
   cell_line_name: Option<String>,
   flask_id: Option<String>,
   passage_number: Option<i32>,
@@ -286,7 +306,9 @@ struct ExportRow {
   cell_density_at_passage: Option<f64>,
   volume: Option<f64>,
   temperature: Option<f64>,
+  #[serde(serialize_with = "csv_text")]
   operator_initials: Option<String>,
+  #[serde(serialize_with = "csv_text")]
   notes: Option<String>,
   created_at: Option<String>,
   updated_at: Option<String>,
@@ -1401,14 +1423,17 @@ pub fn migrate_legacy_backup(state: State<'_, AppState>, payload: BackupPayload)
 #[tauri::command]
 pub fn export_to_csv(state: State<'_, AppState>) -> Result<String, String> {
   let conn = get_connection(&state)?;
+  export_csv_with_connection(&conn)
+}
 
-  let incubators = db::get_incubators(&conn).map_err(|e| e.to_string())?;
-  let cell_lines = db::get_cell_lines(&conn).map_err(|e| e.to_string())?;
-  let flasks = db::get_all_flasks(&conn).map_err(|e| e.to_string())?;
-  let plates = db::get_all_plates(&conn).map_err(|e| e.to_string())?;
-  let measurements = db::get_all_measurements(&conn).map_err(|e| e.to_string())?;
-  let passages = db::get_all_passages(&conn).map_err(|e| e.to_string())?;
-  let plate_wells = db::get_all_plate_wells(&conn).map_err(|e| e.to_string())?;
+fn export_csv_with_connection(conn: &Connection) -> Result<String, String> {
+  let incubators = db::get_incubators(conn).map_err(|e| e.to_string())?;
+  let cell_lines = db::get_cell_lines(conn).map_err(|e| e.to_string())?;
+  let flasks = db::get_all_flasks(conn).map_err(|e| e.to_string())?;
+  let plates = db::get_all_plates(conn).map_err(|e| e.to_string())?;
+  let measurements = db::get_all_measurements(conn).map_err(|e| e.to_string())?;
+  let passages = db::get_all_passages(conn).map_err(|e| e.to_string())?;
+  let plate_wells = db::get_all_plate_wells(conn).map_err(|e| e.to_string())?;
 
   let incubator_names: HashMap<String, String> = incubators
     .iter()
@@ -1926,5 +1951,56 @@ mod validation_contract_tests {
       let actual = validate(command, &case["args"]);
       assert_eq!(actual.err().as_deref(), expected, "{command} {}", case["args"]);
     }
+  }
+}
+
+#[cfg(test)]
+mod csv_export_tests {
+  use super::*;
+
+  #[test]
+  fn formula_triggers_are_prefixed() {
+    for text in ["=1+1", "+SUM(A1)", "-2+3", "@cmd", "\tx", "\rx"] {
+      assert_eq!(neutralize_formula(text), format!("'{text}"), "{text:?}");
+    }
+    for text in ["HEK293", "a=b", "", "1.5", "'=already quoted"] {
+      assert_eq!(neutralize_formula(text), text);
+    }
+  }
+
+  #[test]
+  fn exported_text_cannot_start_a_formula() {
+    let conn = db::Database::in_memory().unwrap();
+    conn.execute_batch(
+      "INSERT INTO incubators VALUES ('i', '=HYPERLINK(\"http://x\")', 37.0, '+note', '2026-01-01T00:00:00Z');
+       INSERT INTO cell_lines VALUES ('c', '@SUM(1)', 24.0, 1.0e6, 70.0, 90.0, '2026-01-01T00:00:00Z');
+       INSERT INTO flasks (id, incubator_id, cell_line_id, passage_number, volume, created_at, updated_at)
+         VALUES ('f', 'i', 'c', 1, 10.0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+       INSERT INTO flask_measurements (id, flask_id, timestamp, measured_cell_density, volume, operator_initials, notes)
+         VALUES ('m', 'f', '2026-01-02T08:00:00Z', -5.0, 10.0, '-AB', '=2+2');",
+    )
+    .unwrap();
+
+    let csv = export_csv_with_connection(&conn).unwrap();
+    let mut reader = csv::ReaderBuilder::new().from_reader(csv.as_bytes());
+    let mut cells = 0;
+    for record in reader.records() {
+      for cell in record.unwrap().iter() {
+        cells += 1;
+        if cell.parse::<f64>().is_ok() {
+          continue; // plain numbers (including negatives) are fine
+        }
+        assert!(
+          !cell.starts_with(['=', '+', '-', '@', '\t', '\r']),
+          "cell starts a formula: {cell:?}"
+        );
+      }
+    }
+    assert!(cells > 0);
+    assert!(csv.contains("'=HYPERLINK"));
+    assert!(csv.contains("'@SUM(1)"));
+    assert!(csv.contains("'-AB"));
+    // A numeric column keeps its sign.
+    assert!(csv.contains(",-5,") || csv.contains(",-5.0,"), "{csv}");
   }
 }

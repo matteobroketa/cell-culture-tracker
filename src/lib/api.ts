@@ -10,6 +10,7 @@ import {
   Plate,
   PlateWell,
 } from "../types";
+import { toCsv } from "./csv";
 import { PlateFormat, buildWellKeys } from "./plates";
 import { desktopInvoke, invokeForStorage } from "./storage-runtime";
 import { validateCommandArgs } from "./validation";
@@ -163,25 +164,6 @@ function getLatestMockDensity(
   return flask.initialCellDensity;
 }
 
-function escapeCsv(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "";
-  }
-  const str = String(value);
-  if (/[",\n]/.test(str)) {
-    return `"${str.replace(/"/g, "\"\"")}"`;
-  }
-  return str;
-}
-
-function toCsv(headers: string[], rows: unknown[][]): string {
-  const lines: string[] = [];
-  lines.push(headers.map((h) => escapeCsv(h)).join(","));
-  for (const row of rows) {
-    lines.push(row.map((v) => escapeCsv(v)).join(","));
-  }
-  return `${lines.join("\n")}\n`;
-}
 
 // Mock implementation for browser-only workflow.
 // Exported for tests; the app uses it only through `invoke` below.
