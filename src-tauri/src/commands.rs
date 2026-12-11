@@ -1275,7 +1275,27 @@ pub fn import_backup(
     return Err("Merge restore is not supported. Use replaceExisting=true.".to_string());
   }
 
+  let db_path = get_db_path(&state)?;
   let mut conn = get_connection(&state)?;
+  restore_backup_with_connection(&mut conn, &db_path, &payload)
+}
+
+fn restore_backup_with_connection(
+  conn: &mut Connection,
+  db_path: &std::path::Path,
+  payload: &BackupPayload,
+) -> Result<(), String> {
+  // Reject a bad backup before anything is cleared.
+  validate_backup_payload(payload)?;
+
+  // Keep a copy of the current data, so a restore can be undone by hand.
+  let snapshot = db::Database::snapshot(conn, db_path, "pre-restore")
+    .map_err(|e| format!("Could not back up the current data before restoring: {e}"))?;
+  let snapshot_name = snapshot
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_default();
+
   let tx = conn.transaction().map_err(|e| e.to_string())?;
 
   let audit_before = db::verify_audit_chain(&tx).map_err(|e| e.to_string())?;
@@ -1283,7 +1303,7 @@ pub fn import_backup(
   // Operational data is replaced; the audit trail is kept and extended.
   db::clear_all_data(&tx).map_err(|e| e.to_string())?;
 
-  insert_backup_records(&tx, &payload)?;
+  insert_backup_records(&tx, payload)?;
 
   log_audit_event(
     &tx,
@@ -1292,7 +1312,7 @@ pub fn import_backup(
     "system",
     None,
     Some(format!(
-      "version={} incubators={} cellLines={} flasks={} plates={} measurements={} passages={} plateWells={} auditEvents={} auditHeadBeforeImport={} auditChainValidBeforeImport={}",
+      "version={} incubators={} cellLines={} flasks={} plates={} measurements={} passages={} plateWells={} auditEvents={} auditHeadBeforeImport={} auditChainValidBeforeImport={} preRestoreSnapshot={}",
       payload.version,
       payload.incubators.len(),
       payload.cell_lines.len(),
@@ -1303,7 +1323,8 @@ pub fn import_backup(
       payload.plate_wells.len(),
       payload.audit_events.len(),
       audit_before.head_hash,
-      audit_before.valid
+      audit_before.valid,
+      snapshot_name
     )),
   )?;
 
@@ -1311,6 +1332,99 @@ pub fn import_backup(
   Ok(())
 }
 
+
+/// Applies the same rules the create commands enforce to every record in a
+/// backup, so a restore cannot bring in values the app would never accept
+/// (zero doubling time, negative densities, unknown flask types, ...).
+/// Errors name the record, for example `cellLines[2] (id abc): Doubling time
+/// must be greater than 0`.
+fn validate_backup_payload(payload: &BackupPayload) -> Result<(), String> {
+  fn at<T>(collection: &str, index: usize, id: &str, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|e| format!("Backup rejected: {collection}[{index}] (id {id}): {e}"))
+  }
+  fn required(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+      return Err(format!("{field} is required"));
+    }
+    Ok(())
+  }
+
+  if payload.version != "1" {
+    return Err(format!("Backup rejected: unsupported backup version {:?}", payload.version));
+  }
+
+  for (i, r) in payload.incubators.iter().enumerate() {
+    at("incubators", i, &r.id, (|| {
+      required("Incubator id", &r.id)?;
+      required("Incubator name", &r.name)?;
+      if !r.temperature.is_finite() || !(0.0..=60.0).contains(&r.temperature) {
+        return Err("Temperature must be between 0 and 60°C".to_string());
+      }
+      Ok(())
+    })())?;
+  }
+  for (i, r) in payload.cell_lines.iter().enumerate() {
+    at("cellLines", i, &r.id, (|| {
+      required("Cell line id", &r.id)?;
+      required("Cell line name", &r.name)?;
+      validate_positive("Doubling time", r.doubling_time)?;
+      validate_positive("Max density", r.max_density)?;
+      validate_cell_line_thresholds(r.yellow_alert_threshold, r.red_alert_threshold)
+    })())?;
+  }
+  for (i, r) in payload.flasks.iter().enumerate() {
+    at("flasks", i, &r.id, (|| {
+      required("Flask id", &r.id)?;
+      validate_flask_type(r.flask_type.trim())?;
+      validate_flask_name(r.flask_name.as_deref())?;
+      validate_medium_name(r.medium.as_deref())?;
+      validate_non_negative_int("Passage number", r.passage_number)?;
+      validate_positive("Volume", r.volume)?;
+      validate_non_negative("Initial cell density", r.initial_cell_density)?;
+      validate_non_negative("Initial cell count", r.initial_cell_count)
+    })())?;
+  }
+  let mut plate_formats = HashMap::new();
+  for (i, r) in payload.plates.iter().enumerate() {
+    at("plates", i, &r.id, (|| {
+      required("Plate id", &r.id)?;
+      validate_plate_name(&r.name)?;
+      validate_plate_format(r.format)
+    })())?;
+    plate_formats.insert(r.id.as_str(), r.format);
+  }
+  for (i, r) in payload.measurements.iter().enumerate() {
+    at("measurements", i, &r.id, (|| {
+      required("Measurement id", &r.id)?;
+      validate_non_negative("Measured cell density", r.measured_cell_density)?;
+      validate_positive("Volume", r.volume)
+    })())?;
+  }
+  for (i, r) in payload.passages.iter().enumerate() {
+    at("passages", i, &r.id, (|| {
+      required("Passage id", &r.id)?;
+      validate_non_negative_int("Passage number", r.passage_number)?;
+      validate_positive("Dilution factor", r.dilution_factor)?;
+      validate_non_negative("Cell density at passage", r.cell_density_at_passage)?;
+      validate_positive("Volume", r.volume)
+    })())?;
+  }
+  for (i, r) in payload.plate_wells.iter().enumerate() {
+    at("plateWells", i, &r.id, (|| {
+      required("Plate well id", &r.id)?;
+      if let Some(density) = r.seeding_density {
+        validate_non_negative("Seeding density", density)?;
+      }
+      if let Some(format) = plate_formats.get(r.plate_id.as_str()) {
+        if !build_plate_well_keys(*format)?.contains(&r.well_key) {
+          return Err(format!("Well {} does not exist on a {format}-well plate", r.well_key));
+        }
+      }
+      Ok(())
+    })())?;
+  }
+  Ok(())
+}
 
 fn insert_backup_records(conn: &Connection, payload: &BackupPayload) -> Result<(), String> {
   for incubator in &payload.incubators {
@@ -1926,5 +2040,109 @@ mod validation_contract_tests {
       let actual = validate(command, &case["args"]);
       assert_eq!(actual.err().as_deref(), expected, "{command} {}", case["args"]);
     }
+  }
+}
+
+#[cfg(test)]
+mod restore_tests {
+  use super::*;
+
+  fn backup() -> BackupPayload {
+    serde_json::from_value(serde_json::json!({
+      "version": "1", "exportedAt": "2026-10-21T00:00:00Z",
+      "incubators": [{"id":"inc", "name":"Lab", "temperature":37.0, "createdAt":"2026-10-21"}],
+      "cellLines": [{"id":"line", "name":"Cells", "doublingTime":24.0, "maxDensity":1000000.0, "yellowAlertThreshold":80.0, "redAlertThreshold":100.0, "createdAt":"2026-10-21"}],
+      "flasks": [{"id":"flask", "incubatorId":"inc", "cellLineId":"line", "flaskType":"T25", "passageNumber":2, "volume":10.0, "initialCellDensity":100.0, "initialCellCount":1000.0, "createdAt":"2026-10-21", "updatedAt":"2026-10-21"}],
+      "plates": [{"id":"plate", "incubatorId":"inc", "name":"Plate", "format":6, "isMixed":false, "primaryCellLineId":"line", "createdAt":"2026-10-21", "updatedAt":"2026-10-21"}],
+      "measurements": [{"id":"measurement", "flaskId":"flask", "timestamp":"2026-10-21", "measuredCellDensity":120.0, "volume":10.0}],
+      "passages": [{"id":"passage", "flaskId":"flask", "passageNumber":2, "timestamp":"2026-10-21", "dilutionFactor":2.0, "cellDensityAtPassage":100.0, "volume":10.0}],
+      "plateWells": [{"id":"well", "plateId":"plate", "wellKey":"A1", "cellLineId":"line", "seedingDensity":100.0, "updatedAt":"2026-10-21"}],
+      "auditEvents": []
+    })).unwrap()
+  }
+
+  fn live_db(dir: &std::path::Path) -> (std::path::PathBuf, Connection) {
+    let path = dir.join("cell_culture.db");
+    db::Database::new(&path).unwrap();
+    let conn = db::Database::get_connection(&path).unwrap();
+    conn.execute_batch(
+      "INSERT INTO incubators VALUES ('live', 'Current incubator', 37.0, NULL, '2026-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    (path, conn)
+  }
+
+  fn incubator_names(conn: &Connection) -> Vec<String> {
+    let mut st = conn.prepare("SELECT name FROM incubators ORDER BY name").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+  }
+
+  fn snapshots(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+      .unwrap()
+      .map(|e| e.unwrap().path())
+      .filter(|p| p.to_string_lossy().contains(".pre-restore-"))
+      .collect()
+  }
+
+  #[test]
+  fn a_valid_backup_passes_validation() {
+    validate_backup_payload(&backup()).unwrap();
+  }
+
+  #[test]
+  fn invalid_records_are_rejected_with_their_location() {
+    type Mutation = Box<dyn Fn(&mut BackupPayload)>;
+    let cases: Vec<(&str, Mutation)> = vec![
+      ("version", Box::new(|p| p.version = "9".into())),
+      ("incubators[0]", Box::new(|p| p.incubators[0].temperature = 400.0)),
+      ("cellLines[0]", Box::new(|p| p.cell_lines[0].doubling_time = 0.0)),
+      ("cellLines[0]", Box::new(|p| p.cell_lines[0].yellow_alert_threshold = 150.0)),
+      ("cellLines[0]", Box::new(|p| p.cell_lines[0].max_density = f64::NAN)),
+      ("flasks[0]", Box::new(|p| p.flasks[0].flask_type = "T999".into())),
+      ("flasks[0]", Box::new(|p| p.flasks[0].volume = -1.0)),
+      ("plates[0]", Box::new(|p| p.plates[0].format = 7)),
+      ("measurements[0]", Box::new(|p| p.measurements[0].measured_cell_density = -5.0)),
+      ("passages[0]", Box::new(|p| p.passages[0].dilution_factor = 0.0)),
+      ("plateWells[0]", Box::new(|p| p.plate_wells[0].well_key = "H12".into())),
+    ];
+    for (location, mutate) in cases {
+      let mut payload = backup();
+      mutate(&mut payload);
+      let err = validate_backup_payload(&payload).unwrap_err();
+      assert!(err.contains(location), "expected {location} in {err:?}");
+    }
+  }
+
+  #[test]
+  fn an_invalid_backup_leaves_current_data_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut conn) = live_db(dir.path());
+    let mut payload = backup();
+    payload.cell_lines[0].doubling_time = 0.0;
+
+    assert!(restore_backup_with_connection(&mut conn, &path, &payload).is_err());
+    assert_eq!(incubator_names(&conn), vec!["Current incubator"]);
+    assert!(snapshots(dir.path()).is_empty(), "nothing to undo, so no snapshot");
+  }
+
+  #[test]
+  fn a_restore_snapshots_the_current_data_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut conn) = live_db(dir.path());
+
+    restore_backup_with_connection(&mut conn, &path, &backup()).unwrap();
+    assert_eq!(incubator_names(&conn), vec!["Lab"]);
+
+    let snaps = snapshots(dir.path());
+    assert_eq!(snaps.len(), 1, "{snaps:?}");
+    let snapshot = Connection::open(&snaps[0]).unwrap();
+    assert_eq!(incubator_names(&snapshot), vec!["Current incubator"]);
+
+    let details: String = conn
+      .query_row("SELECT details FROM audit_events WHERE action = 'import'", [], |r| r.get(0))
+      .unwrap();
+    let name = snaps[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(details.contains(&format!("preRestoreSnapshot={name}")), "{details}");
   }
 }

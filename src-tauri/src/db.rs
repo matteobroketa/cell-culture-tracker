@@ -71,16 +71,25 @@ impl Database {
   /// Copies the database next to itself before a schema upgrade, so a failed
   /// or unwanted upgrade can be undone by hand.
   fn snapshot_before_migration(conn: &Connection, path: &Path, from_version: i64) -> Result<(), String> {
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    Self::snapshot(conn, path, &format!("pre-v{LATEST_SCHEMA_VERSION}-from-v{from_version}"))
+      .map(|_| ())
+      .map_err(|e| format!("Could not back up the database before upgrading it: {e}"))
+  }
+
+  /// Copies the database next to itself as `<file>.<label>-<timestamp>.bak`
+  /// and returns the copy's path. `VACUUM INTO` cannot run inside a
+  /// transaction, so call this before beginning one.
+  pub fn snapshot(conn: &Connection, path: &Path, label: &str) -> Result<std::path::PathBuf, String> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let file_name = path
       .file_name()
       .and_then(|n| n.to_str())
       .unwrap_or("cell_culture.db");
-    let snapshot = path.with_file_name(format!("{file_name}.pre-v{LATEST_SCHEMA_VERSION}-from-v{from_version}-{stamp}.bak"));
+    let snapshot = path.with_file_name(format!("{file_name}.{label}-{stamp}.bak"));
     conn
       .execute("VACUUM INTO ?1", [snapshot.to_string_lossy().to_string()])
-      .map_err(|e| format!("Could not back up the database before upgrading it: {e}"))?;
-    Ok(())
+      .map_err(|e| e.to_string())?;
+    Ok(snapshot)
   }
 
   /// Applies every migration newer than the database's `user_version`, each in
